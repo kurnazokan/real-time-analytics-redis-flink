@@ -1,0 +1,250 @@
+services:
+  # Zookeeper for Kafka
+  zookeeper:
+    image: confluentinc/cp-zookeeper:7.5.0
+    hostname: zookeeper
+    container_name: oeya-zookeeper
+    ports:
+      - "2181:2181"
+    environment:
+      ZOOKEEPER_CLIENT_PORT: 2181
+      ZOOKEEPER_TICK_TIME: 2000
+    networks:
+      - oeya-network
+
+  # Kafka Message Broker
+  kafka:
+    image: confluentinc/cp-kafka:7.5.0
+    hostname: kafka
+    container_name: oeya-kafka
+    depends_on:
+      - zookeeper
+    ports:
+      - "9092:9092"
+      - "29092:29092"
+    environment:
+      KAFKA_BROKER_ID: 1
+      KAFKA_ZOOKEEPER_CONNECT: 'zookeeper:2181'
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: PLAINTEXT:PLAINTEXT,PLAINTEXT_HOST:PLAINTEXT
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:29092,PLAINTEXT_HOST://localhost:9092
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: 'true'
+    networks:
+      - oeya-network
+
+  # Kafka UI for monitoring
+  kafka-ui:
+    image: provectuslabs/kafka-ui:latest
+    container_name: oeya-kafka-ui
+    depends_on:
+      - kafka
+    ports:
+      - "8080:8080"
+    environment:
+      KAFKA_CLUSTERS_0_NAME: oeya-cluster
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:29092
+      KAFKA_CLUSTERS_0_ZOOKEEPER: zookeeper:2181
+    networks:
+      - oeya-network
+
+  # PostgreSQL for Analytics Storage
+  postgres:
+    image: timescale/timescaledb:latest-pg15
+    container_name: oeya-postgres
+    ports:
+      - "5432:5432"
+    environment:
+      POSTGRES_DB: oeya_analytics
+      POSTGRES_USER: oeya
+      POSTGRES_PASSWORD: oeya123
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./init-db.sql:/docker-entrypoint-initdb.d/init-db.sql
+    networks:
+      - oeya-network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U oeya"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Redis for Real-time Cache
+  redis:
+    image: redis:7-alpine
+    container_name: oeya-redis
+    ports:
+      - "6379:6379"
+    command: redis-server --appendonly yes
+    volumes:
+      - redis-data:/data
+    networks:
+      - oeya-network
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Apache Flink JobManager
+  flink-jobmanager:
+    image: flink:1.18-scala_2.12
+    container_name: oeya-flink-jobmanager
+    ports:
+      - "8081:8081"
+    command: jobmanager
+    environment:
+      - |
+        FLINK_PROPERTIES=
+        jobmanager.rpc.address: flink-jobmanager
+        parallelism.default: 2
+        state.backend: filesystem
+        state.checkpoints.dir: file:///tmp/flink-checkpoints
+        state.savepoints.dir: file:///tmp/flink-savepoints
+    volumes:
+      - ./flink-jobs:/opt/flink-jobs
+      - flink-checkpoints:/tmp/flink-checkpoints
+      - flink-savepoints:/tmp/flink-savepoints
+    networks:
+      - oeya-network
+
+  # Apache Flink TaskManager
+  flink-taskmanager:
+    image: flink:1.18-scala_2.12
+    depends_on:
+      - flink-jobmanager
+    command: taskmanager
+    environment:
+      - |
+        FLINK_PROPERTIES=
+        jobmanager.rpc.address: flink-jobmanager
+        taskmanager.numberOfTaskSlots: 4
+        parallelism.default: 2
+    volumes:
+      - ./flink-jobs:/opt/flink-jobs
+      - flink-checkpoints:/tmp/flink-checkpoints
+      - flink-savepoints:/tmp/flink-savepoints
+    networks:
+      - oeya-network
+    deploy:
+      replicas: 2
+
+  # Grafana for Dashboards
+  grafana:
+    image: grafana/grafana:latest
+    container_name: oeya-grafana
+    depends_on:
+      - postgres
+    ports:
+      - "3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin123
+      GF_INSTALL_PLUGINS: redis-datasource
+    volumes:
+      - grafana-data:/var/lib/grafana
+      - ./grafana/provisioning:/etc/grafana/provisioning
+      - ./grafana/dashboards:/var/lib/grafana/dashboards
+    networks:
+      - oeya-network
+
+  # FastAPI Backend
+  api:
+    build:
+      context: ./api
+      dockerfile: Dockerfile
+    container_name: oeya-api
+    depends_on:
+      - postgres
+      - redis
+      - kafka
+    ports:
+      - "8000:8000"
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: oeya_analytics
+      POSTGRES_USER: oeya
+      POSTGRES_PASSWORD: oeya123
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+    volumes:
+      - ./api:/app
+    networks:
+      - oeya-network
+    command: uvicorn main:app --host 0.0.0.0 --port 8000 --reload
+
+  # Data Simulator (Producer)
+  simulator:
+    build:
+      context: ./simulator
+      dockerfile: Dockerfile
+    container_name: oeya-simulator
+    depends_on:
+      - kafka
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      SIMULATION_SPEED: 1
+    volumes:
+      - ./trips.parquet:/data/trips.parquet
+      - ./drivers.parquet:/data/drivers.parquet
+      - ./passengers.parquet:/data/passengers.parquet
+    networks:
+      - oeya-network
+
+  # Redis Cache Updater
+  redis-updater:
+    build:
+      context: ./redis-updater
+      dockerfile: Dockerfile
+    container_name: oeya-redis-updater
+    depends_on:
+      - postgres
+      - redis
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: oeya_analytics
+      POSTGRES_USER: oeya
+      POSTGRES_PASSWORD: oeya123
+      REDIS_HOST: redis
+      REDIS_PORT: 6379
+      UPDATE_INTERVAL: 5
+    networks:
+      - oeya-network
+
+  # Stream Processor (Simple Kafka Consumer)
+  processor:
+    build:
+      context: ./processor
+      dockerfile: Dockerfile
+    container_name: oeya-processor
+    depends_on:
+      - kafka
+      - postgres
+    environment:
+      KAFKA_BOOTSTRAP_SERVERS: kafka:29092
+      KAFKA_TOPIC: trip-events
+      KAFKA_GROUP_ID: simple-processor
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: oeya_analytics
+      POSTGRES_USER: oeya
+      POSTGRES_PASSWORD: oeya123
+    networks:
+      - oeya-network
+
+networks:
+  oeya-network:
+    driver: bridge
+
+volumes:
+  postgres-data:
+  redis-data:
+  grafana-data:
+  flink-checkpoints:
+  flink-savepoints:
+

@@ -1,0 +1,42 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+venv/
+env/
+ENV/
+.venv
+*.egg-info/
+dist/
+build/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Docker
+.env
+
+# Data (parquet files are large)
+*.parquet
+
+# Temporary files
+*.tmp
+*.log
+demo_outputs/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Analysis scripts
+analyze_data.py
